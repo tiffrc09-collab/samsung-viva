@@ -1,0 +1,159 @@
+// This code controls an advanced water filter system using an ESP32.
+// It reads from pH, TDS, and temperature sensors and sends the data to a
+// Firebase Realtime Database.
+
+// Required libraries
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <LiquidCrystal_I2C.h>
+#include <DFRobot_TDS.h>
+#include <DFRobot_PH.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// --- WiFi and Database Configuration ---
+#define WIFI_SSID "YOUR_WIFI_SSID"        // Replace with your WiFi network name
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD" // Replace with your WiFi password
+
+// Firebase project configuration
+#define FIREBASE_HOST "YOUR_FIREBASE_PROJECT_ID.firebaseio.com"
+#define FIREBASE_AUTH "YOUR_FIREBASE_DATABASE_SECRET" // or use an API key
+
+// Define Firebase Data object
+FirebaseData fbdo;
+
+// --- Sensor Pin Definitions ---
+const int tdsSensorPin = 35;  // ESP32 GPIO35 for TDS sensor
+const int phSensorPin = 34;   // ESP32 GPIO34 for pH sensor
+const int tempSensorPin = 4;  // ESP32 GPIO4 for DS18B20 temperature sensor
+
+// --- Output Pin Definitions ---
+const int pumpPin = 18;      // ESP32 GPIO18 to control the pump
+const int redLedPin = 16;    // ESP32 GPIO16 for the red LED
+const int greenLedPin = 17;  // ESP32 GPIO17 for the green LED
+
+// --- Object Instantiation ---
+LiquidCrystal_I2C lcd(0x27, 16, 2); // Set the LCD address and dimensions
+DFRobot_TDS tdsSensor;            // TDS sensor object
+DFRobot_PH phSensor;              // pH sensor object
+OneWire oneWire(tempSensorPin);    // OneWire instance for temperature sensor
+DallasTemperature tempSensor(&oneWire); // DallasTemperature instance
+
+// --- Global Variables ---
+float temperature = 25.0; // Initial temperature for sensor calibration
+unsigned long tempUpdateTimer;
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Water Filter");
+  lcd.setCursor(0, 1);
+  lcd.print("System Starting...");
+
+  // Initialize sensors
+  tdsSensor.begin();
+  phSensor.begin();
+  tempSensor.begin();
+  tempUpdateTimer = millis();
+  
+  // Configure output pins
+  pinMode(pumpPin, OUTPUT);
+  pinMode(redLedPin, OUTPUT);
+  pinMode(greenLedPin, OUTPUT);
+  
+  // Connect to WiFi
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting to WiFi...");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected.");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  // Connect to Firebase
+  Firebase.begin(FIREBASE_HOST, FIREBASE_AUTH);
+  Firebase.reconnectWiFi(true);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("System Ready");
+}
+
+void loop() {
+  // Update temperature every 10 seconds (for sensor calibration)
+  if (millis() - tempUpdateTimer > 10000) {
+    tempSensor.requestTemperatures();
+    temperature = tempSensor.getTempCByIndex(0);
+    tempUpdateTimer = millis();
+  }
+
+  // Read sensor values
+  float voltagePH = analogRead(phSensorPin) / 4096.0 * 3.3; // Convert analog reading to voltage
+  float phValue = phSensor.readPH(voltagePH, temperature);
+
+  float voltageTDS = analogRead(tdsSensorPin) / 4096.0 * 3.3; // Convert analog reading to voltage
+  float tdsValue = tdsSensor.readTDS(voltageTDS, temperature);
+  
+  // Display readings on LCD
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("PH:");
+  lcd.print(phValue);
+  lcd.print(" TDS:");
+  lcd.print(tdsValue);
+  
+  lcd.setCursor(0, 1);
+  lcd.print("Temp:");
+  lcd.print(temperature);
+  lcd.print("C");
+  
+  // --- Water Quality Logic ---
+  // These are example thresholds. You can adjust them based on your needs.
+  // Generally, pH 6.5-8.5 is safe, and TDS should be low (e.g., < 500 ppm).
+  const float dirtyPH_min = 6.0;
+  const float dirtyPH_max = 9.0;
+  const float dirtyTDS_max = 500.0;
+  
+  bool isDirty = false;
+  
+  if (phValue < dirtyPH_min || phValue > dirtyPH_max || tdsValue > dirtyTDS_max) {
+    isDirty = true;
+  }
+  
+  if (isDirty) {
+    // Water is dirty, turn on the pump and red LED
+    digitalWrite(pumpPin, HIGH);
+    digitalWrite(redLedPin, HIGH);
+    digitalWrite(greenLedPin, LOW);
+    
+    // Send data to Firebase
+    Firebase.setFloat(fbdo, "/water_quality/ph", phValue);
+    Firebase.setFloat(fbdo, "/water_quality/tds", tdsValue);
+    Firebase.setFloat(fbdo, "/water_quality/temperature", temperature);
+    Firebase.setString(fbdo, "/water_quality/status", "Dirty");
+    
+    Serial.println("Water is dirty. Pump is ON. Data sent to Firebase.");
+    
+  } else {
+    // Water is clean, turn off the pump and turn on the green LED
+    digitalWrite(pumpPin, LOW);
+    digitalWrite(redLedPin, LOW);
+    digitalWrite(greenLedPin, HIGH);
+    
+    // Send data to Firebase
+    Firebase.setFloat(fbdo, "/water_quality/ph", phValue);
+    Firebase.setFloat(fbdo, "/water_quality/tds", tdsValue);
+    Firebase.setFloat(fbdo, "/water_quality/temperature", temperature);
+    Firebase.setString(fbdo, "/water_quality/status", "Clean");
+    
+    Serial.println("Water is clean. Pump is OFF. Data sent to Firebase.");
+  }
+  
+  delay(5000); // Read sensors and send data every 5 seconds
+}
